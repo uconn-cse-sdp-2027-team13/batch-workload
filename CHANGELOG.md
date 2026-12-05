@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Centralized GitHub Actions CI verification workflow calling reusable pipeline from org `.github` ([#4](https://github.com/uconn-cse-sdp-2027-team13/batch-workload/issues/4)).
 - Added `mysql-connector-j` 8.4.0, plus JUnit 5.10.2 and H2 2.3.232 for tests; `worker.jar` now bundles the MySQL driver ([#3](https://github.com/uconn-cse-sdp-2027-team13/batch-workload/issues/3)).
 - S3 storage tests cover path-style streaming, missing-object and access-denied handling, retryable timeout/throttling/server responses, and connection failures.
+- Added configurable in-pod step-level retry helper (`StepRetrier`, `STEP_MAX_RETRIES`, `STEP_RETRY_DELAY_MS`) covering `FETCH`, `VALIDATE`, `LOAD`, and `VERIFY` steps with exponential backoff and retry logging, plus unit tests ([#9](https://github.com/uconn-cse-sdp-2027-team13/batch-workload/issues/9)).
+- Added `SIGTERM` graceful shutdown hook and interruption checks (`ShutdownSignal`, `GracefulShutdownException`) so `CsvLoader` commits the active batch and `file_progress` checkpoint before exiting with code `10` ([#9](https://github.com/uconn-cse-sdp-2027-team13/batch-workload/issues/9)).
 
 ### Changed
 

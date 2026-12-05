@@ -83,6 +83,38 @@ class WorkerConfigTest {
         assertThrows(WorkerInputException.class, () -> WorkerConfig.fromEnv(env));
     }
 
+    @Test
+    void stepRetrySettingsUseDefaultsAndAllowZeroOverrides() {
+        WorkerConfig defaults = WorkerConfig.fromEnv(validEnv());
+        assertEquals(WorkerConfig.DEFAULT_STEP_MAX_RETRIES, defaults.stepMaxRetries());
+        assertEquals(WorkerConfig.DEFAULT_STEP_RETRY_DELAY_MS, defaults.stepRetryDelayMs());
+
+        Map<String, String> env = validEnv();
+        env.put("STEP_MAX_RETRIES", "0");
+        env.put("STEP_RETRY_DELAY_MS", "250");
+        WorkerConfig overridden = WorkerConfig.fromEnv(env);
+        assertEquals(0, overridden.stepMaxRetries());
+        assertEquals(250L, overridden.stepRetryDelayMs());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"-1", "abc"})
+    void rejectsInvalidStepMaxRetries(String value) {
+        Map<String, String> env = validEnv();
+        env.put("STEP_MAX_RETRIES", value);
+
+        assertThrows(WorkerInputException.class, () -> WorkerConfig.fromEnv(env));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"-1", "fast"})
+    void rejectsInvalidStepRetryDelayMs(String value) {
+        Map<String, String> env = validEnv();
+        env.put("STEP_RETRY_DELAY_MS", value);
+
+        assertThrows(WorkerInputException.class, () -> WorkerConfig.fromEnv(env));
+    }
+
     private static Map<String, String> validEnv() {
         Map<String, String> env = new HashMap<>();
         env.put("JOB_ID", "job-1");
