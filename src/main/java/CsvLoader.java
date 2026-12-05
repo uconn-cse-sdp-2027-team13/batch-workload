@@ -1,7 +1,5 @@
 import java.io.BufferedReader;
 import java.io.IOException;
-import java.io.InterruptedIOException;
-import java.nio.channels.ClosedByInterruptException;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.ArrayList;
@@ -86,9 +84,12 @@ final class CsvLoader {
             String line;
             try {
                 line = dataLines.readLine();
-            } catch (InterruptedIOException | ClosedByInterruptException interrupted) {
+            } catch (IOException failure) {
+                if (!shutdownSignal.isShutdownRequested(failure)) {
+                    throw failure;
+                }
                 progress = flushPendingBatch(progress, batch, linesInBatch, lineNumber);
-                throw new GracefulShutdownException(WorkerStep.LOAD, progress, interrupted);
+                throw new GracefulShutdownException(WorkerStep.LOAD, progress, failure);
             }
             if (line == null) {
                 break;
@@ -127,8 +128,11 @@ final class CsvLoader {
                 if (dataLines.readLine() == null) {
                     break;
                 }
-            } catch (InterruptedIOException | ClosedByInterruptException interrupted) {
-                throw new GracefulShutdownException(WorkerStep.LOAD, progress, interrupted);
+            } catch (IOException failure) {
+                if (!shutdownSignal.isShutdownRequested(failure)) {
+                    throw failure;
+                }
+                throw new GracefulShutdownException(WorkerStep.LOAD, progress, failure);
             }
             skipped++;
         }
@@ -148,38 +152,66 @@ final class CsvLoader {
                              int linesInBatch, long lastLineNumber) throws SQLException {
         int failed = linesInBatch - rows.size(); // lines that did not parse into a row
         LoadProgress updated = progress.plusBatch(linesInBatch, rows.size(), failed, lastLineNumber);
-        return retrier.runCommit(WorkerStep.LOAD, () -> {
-            reconnectIfNeeded();
-            try {
-                store.insertRows(connection, jobId, rows);
-                store.saveProgress(connection, jobId, updated);
-                connection.commit();
-                return updated;
-            } catch (SQLException e) {
-                rollbackAfter(e);
-                throw e;
+        return retrier.runCommit(WorkerStep.LOAD, new StepRetrier.StepAction<LoadProgress, SQLException>() {
+            private boolean commitOutcomeUnknown;
+
+            @Override
+            public LoadProgress execute() throws SQLException {
+                reconnectIfNeeded();
+                try {
+                    if (commitOutcomeUnknown) {
+                        // A locking read waits for the prior transaction to resolve before we replay it.
+                        LoadProgress persisted = store.readProgressForUpdate(connection, jobId);
+                        if (persisted.equals(updated)) {
+                            connection.rollback(); // Release the checkpoint lock.
+                            return updated;
+                        }
+                        if (!persisted.equals(progress)) {
+                            throw new SQLException("Checkpoint changed while retrying a batch for job " + jobId
+                                    + ": expected " + progress + " or " + updated + ", found " + persisted);
+                        }
+                    }
+                    store.insertRows(connection, jobId, rows);
+                    store.saveProgress(connection, jobId, updated);
+                    commitOutcomeUnknown = true;
+                    connection.commit();
+                    return updated;
+                } catch (SQLException e) {
+                    rollbackAfter(e);
+                    throw e;
+                }
             }
         });
     }
 
     private void reconnectIfNeeded() throws SQLException {
         if (connectionSupplier == null) {
+            if (connection == null) {
+                throw new SQLException("Cannot reuse a connection after rollback failed");
+            }
             return;
         }
-        boolean valid;
-        try {
-            valid = !connection.isClosed() && connection.isValid(2);
-        } catch (SQLException e) {
-            valid = false;
-        }
-        if (!valid) {
+        if (connection != null) {
+            try {
+                if (!connection.isClosed() && connection.isValid(2)) {
+                    return;
+                }
+            } catch (SQLException ignored) {
+            }
             try {
                 connection.close();
             } catch (SQLException ignored) {
             }
-            connection = connectionSupplier.get();
-            connection.setAutoCommit(false);
+            connection = null;
         }
+        Connection replacement = connectionSupplier.get();
+        try {
+            replacement.setAutoCommit(false);
+        } catch (SQLException failure) {
+            closeAfterFailure(replacement, failure);
+            throw failure;
+        }
+        connection = replacement;
     }
 
     // Undo the half-finished batch so its rows and its progress update are both discarded.
@@ -187,8 +219,17 @@ final class CsvLoader {
         try {
             connection.rollback();
         } catch (SQLException rollbackError) {
-            // The database is probably unreachable; keep the first error as the main one.
             original.addSuppressed(rollbackError);
+            closeAfterFailure(connection, original);
+            connection = null;
+        }
+    }
+
+    private static void closeAfterFailure(Connection connection, SQLException original) {
+        try {
+            connection.close();
+        } catch (SQLException closeError) {
+            original.addSuppressed(closeError);
         }
     }
 }

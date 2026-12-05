@@ -1,25 +1,37 @@
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.ByteArrayInputStream;
 import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
+import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
+import java.sql.SQLRecoverableException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /** End-to-end tests: real CSV file on disk, in-memory database, check the exit code and the tables. */
 class MainTest {
@@ -138,7 +150,7 @@ class MainTest {
     }
 
     @Test
-    void transientStorageFetchAndStreamErrorsRecoverAndFinishJob() throws Exception {
+    void transientStorageFetchAndSocketTimeoutsRecoverAndFinishJob() throws Exception {
         Path csv = writeCsv(CsvRowParser.EXPECTED_HEADER, validRows(1, 2500));
         Map<String, String> env = env(csv, db.url);
         env.put("STEP_MAX_RETRIES", "3");
@@ -147,12 +159,15 @@ class MainTest {
         AtomicInteger openAttempts = new AtomicInteger();
         Main.InputOpener flakyOpener = cfg -> {
             int call = openAttempts.incrementAndGet();
-            if (call <= 2) {
-                throw new RetryableStorageException("transient S3 503 on open #" + call, null);
+            if (call == 1) {
+                throw new RetryableStorageException("transient S3 503 on open", null);
+            }
+            if (call == 2) {
+                throw storageSocketTimeout();
             }
             InputStream fileStream = Files.newInputStream(csv);
             if (call == 3) {
-                // Fail after yielding enough bytes for header + batch 1, simulating mid-stream drop during LOAD.
+                // Time out after yielding enough bytes for the header and first batch.
                 return new FailingAfterBytesStream(fileStream, 90_000);
             }
             return fileStream;
@@ -283,6 +298,102 @@ class MainTest {
         assertEquals(new LoadProgress(1500, 1500, 0, 1500), db.progress(JOB_ID));
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void commitConnectionLossRecoversWithOneRetry(boolean committedBeforeDisconnect) throws Exception {
+        Path csv = writeCsv(CsvRowParser.EXPECTED_HEADER, validRows(1, 1500));
+        Map<String, String> env = env(csv, db.url);
+        env.put("STEP_MAX_RETRIES", "1");
+        env.put("STEP_RETRY_DELAY_MS", "0");
+        AtomicInteger connectAttempts = new AtomicInteger();
+
+        int exitCode = Main.run(
+                env,
+                new ShutdownSignal(),
+                cfg -> Files.newInputStream(csv),
+                cfg -> {
+                    Connection connection = DriverManager.getConnection(cfg.jdbcUrl(), cfg.dbUser(), cfg.dbPassword());
+                    if (connectAttempts.incrementAndGet() != 1) {
+                        return connection;
+                    }
+                    return (Connection) Proxy.newProxyInstance(
+                            Connection.class.getClassLoader(), new Class<?>[]{Connection.class}, (proxy, method, args) -> {
+                                if (method.getName().equals("commit")) {
+                                    if (committedBeforeDisconnect) {
+                                        connection.commit();
+                                    }
+                                    connection.close();
+                                    throw new SQLRecoverableException("Connection lost during commit", "08007");
+                                }
+                                try {
+                                    return method.invoke(connection, args);
+                                } catch (InvocationTargetException e) {
+                                    throw e.getCause();
+                                }
+                            });
+                },
+                new AccountPaymentStore());
+
+        assertEquals(ExitCode.SUCCESS.code(), exitCode);
+        assertEquals(2, connectAttempts.get());
+        assertEquals(1500, db.count("SELECT COUNT(*) FROM account_payment"));
+        assertEquals(new LoadProgress(1500, 1500, 0, 1500), db.progress(JOB_ID));
+    }
+
+    @Test
+    void shutdownCancelsBlockedReadAndCommitsPartialBatch() throws Exception {
+        String csv = CsvRowParser.EXPECTED_HEADER + "\n" + validRows(1, 1).get(0) + "\n";
+        CountDownLatch readBlocked = new CountDownLatch(1);
+        CountDownLatch inputClosed = new CountDownLatch(1);
+        InputStream blockedInput = new FilterInputStream(
+                new ByteArrayInputStream(csv.getBytes(StandardCharsets.UTF_8))) {
+            @Override
+            public int read(byte[] bytes, int offset, int length) throws IOException {
+                int count = super.read(bytes, offset, length);
+                if (count >= 0) {
+                    return count;
+                }
+
+                readBlocked.countDown();
+                try {
+                    if (!inputClosed.await(10, TimeUnit.SECONDS)) {
+                        throw new IOException("Test input was never closed");
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Test thread interrupted", e);
+                }
+                throw new RetryableStorageException("Input was closed", null);
+            }
+
+            @Override
+            public void close() {
+                inputClosed.countDown();
+            }
+        };
+
+        ShutdownSignal shutdown = new ShutdownSignal();
+        ExecutorService worker = Executors.newSingleThreadExecutor();
+        try {
+            Future<Integer> exitCode = worker.submit(() -> Main.run(
+                    env(tempDir.resolve("unused.csv"), db.url),
+                    shutdown,
+                    cfg -> blockedInput,
+                    cfg -> DriverManager.getConnection(cfg.jdbcUrl(), cfg.dbUser(), cfg.dbPassword()),
+                    new AccountPaymentStore()));
+
+            assertTrue(readBlocked.await(5, TimeUnit.SECONDS), "worker reached the blocking read");
+            shutdown.requestShutdown();
+
+            assertEquals(ExitCode.RETRYABLE_FAILURE.code(), exitCode.get(5, TimeUnit.SECONDS));
+            assertEquals(1, db.count("SELECT COUNT(*) FROM account_payment"));
+            assertEquals(new LoadProgress(1, 1, 0, 1), db.progress(JOB_ID));
+        } finally {
+            blockedInput.close();
+            worker.shutdownNow();
+        }
+    }
+
     @Test
     void shutdownMidLoadCommitsCheckpointAndResumesToCompletion() throws Exception {
         Path csv = writeCsv(CsvRowParser.EXPECTED_HEADER, validRows(1, 2500));
@@ -370,6 +481,10 @@ class MainTest {
         }
     }
 
+    private static RetryableStorageException storageSocketTimeout() {
+        return new RetryableStorageException("simulated S3 timeout", new SocketTimeoutException("Read timed out"));
+    }
+
     private static final class FailingAfterBytesStream extends FilterInputStream {
         private final long maxBytes;
         private long readBytes;
@@ -382,7 +497,7 @@ class MainTest {
         @Override
         public int read() throws IOException {
             if (readBytes >= maxBytes) {
-                throw new RetryableStorageException("simulated S3 stream reset", null);
+                throw storageSocketTimeout();
             }
             int value = super.read();
             if (value >= 0) {
@@ -394,7 +509,7 @@ class MainTest {
         @Override
         public int read(byte[] b, int off, int len) throws IOException {
             if (readBytes >= maxBytes) {
-                throw new RetryableStorageException("simulated S3 stream reset", null);
+                throw storageSocketTimeout();
             }
             int allowed = (int) Math.min(len, maxBytes - readBytes);
             int n = super.read(b, off, allowed);

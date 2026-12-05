@@ -1,7 +1,5 @@
 import java.io.IOException;
-import java.io.InterruptedIOException;
 import java.io.PrintStream;
-import java.nio.channels.ClosedByInterruptException;
 import java.sql.SQLException;
 import java.util.Objects;
 
@@ -99,7 +97,7 @@ final class StepRetrier {
             } catch (WorkerInputException | GracefulShutdownException e) {
                 throw e;
             } catch (Exception e) {
-                if (isInterruptFailure(e) || shutdownSignal.isShutdownRequested()) {
+                if (shutdownSignal.isShutdownRequested(e)) {
                     throw new GracefulShutdownException(step, null, e);
                 }
                 if (!isRetriable(e, retryStorageErrors, retrySqlErrors) || attempt > maxRetries) {
@@ -139,17 +137,6 @@ final class StepRetrier {
     private static boolean isRetriable(Exception e, boolean retryStorageErrors, boolean retrySqlErrors) {
         return (retryStorageErrors && e instanceof RetryableStorageException)
                 || (retrySqlErrors && e instanceof SQLException);
-    }
-
-    private static boolean isInterruptFailure(Throwable t) {
-        for (Throwable cur = t; cur != null; cur = cur.getCause()) {
-            if (cur instanceof InterruptedException
-                    || cur instanceof InterruptedIOException
-                    || cur instanceof ClosedByInterruptException) {
-                return true;
-            }
-        }
-        return false;
     }
 
     private static String failureReason(Throwable t) {
