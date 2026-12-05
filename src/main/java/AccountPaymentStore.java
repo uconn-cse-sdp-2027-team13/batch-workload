@@ -41,7 +41,15 @@ class AccountPaymentStore { // not final, so a test can watch each saveProgress 
 
     /** Saved progress from an earlier attempt, or NONE if this is the first attempt. */
     LoadProgress readProgress(Connection connection, String jobId) throws SQLException {
-        try (PreparedStatement statement = connection.prepareStatement(SELECT_PROGRESS)) {
+        return readProgress(connection, jobId, SELECT_PROGRESS);
+    }
+
+    LoadProgress readProgressForUpdate(Connection connection, String jobId) throws SQLException {
+        return readProgress(connection, jobId, SELECT_PROGRESS + " FOR UPDATE");
+    }
+
+    private LoadProgress readProgress(Connection connection, String jobId, String query) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement(query)) {
             statement.setString(1, jobId);
             statement.setString(2, STEP);
             try (ResultSet result = statement.executeQuery()) {

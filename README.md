@@ -22,9 +22,10 @@ used as supplied. Mount `/data` only for this standalone local-file mode.
 
 Transient S3 (`FETCH`, `VALIDATE`, stream reads during `LOAD`) and MySQL
 (`LOAD`, `VERIFY`) failures retry up to `STEP_MAX_RETRIES` times with backoff
-before escalating. On `SIGTERM`, a JVM shutdown hook requests graceful shutdown
-so the worker commits its active batch and `file_progress` checkpoint before
-exiting with code `10`.
+before escalating. On `SIGTERM`, the worker cancels any pending input read and
+commits its active batch and `file_progress` checkpoint before exiting with
+code `10`. If the shutdown deadline expires, the worker exits with code `10` and
+the next attempt resumes from the last committed checkpoint.
 
 Exit codes are `0` for success, `10` for retryable S3 or database failures or
 graceful shutdown checkpointing, and `20` for invalid configuration, missing

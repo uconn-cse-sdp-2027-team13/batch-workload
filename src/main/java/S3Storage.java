@@ -49,9 +49,20 @@ final class S3Storage {
         }
     }
 
-    private static final class ClosingS3Stream extends java.io.FilterInputStream {
+    static final class ClosingS3Stream extends java.io.FilterInputStream {
+        private final ResponseInputStream<GetObjectResponse> response;
         private final S3Client client;
-        ClosingS3Stream(InputStream stream, S3Client client) { super(stream); this.client = client; }
+
+        ClosingS3Stream(ResponseInputStream<GetObjectResponse> response, S3Client client) {
+            super(response);
+            this.response = response;
+            this.client = client;
+        }
+
+        void abort() {
+            response.abort();
+        }
+
         @Override public int read() throws IOException {
             try { return super.read(); } catch (IOException e) { throw new RetryableStorageException("S3 stream failed", e); }
         }

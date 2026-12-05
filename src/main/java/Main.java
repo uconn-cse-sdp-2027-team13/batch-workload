@@ -3,8 +3,6 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
-import java.io.InterruptedIOException;
-import java.nio.channels.ClosedByInterruptException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.sql.Connection;
@@ -39,15 +37,15 @@ public class Main {
         AtomicInteger exitCodeHolder = new AtomicInteger(ExitCode.RETRYABLE_FAILURE.code());
         Thread shutdownHook = new Thread(() -> {
             shutdownSignal.requestShutdown();
+            int shutdownExitCode = ExitCode.RETRYABLE_FAILURE.code();
             try {
                 if (finished.await(SHUTDOWN_WAIT_SECONDS, TimeUnit.SECONDS)) {
-                    System.out.flush();
-                    System.err.flush();
-                    Runtime.getRuntime().halt(exitCodeHolder.get());
+                    shutdownExitCode = exitCodeHolder.get();
                 }
             } catch (InterruptedException ignored) {
                 Thread.currentThread().interrupt();
             }
+            Runtime.getRuntime().halt(shutdownExitCode);
         }, "graceful-shutdown");
         Runtime.getRuntime().addShutdownHook(shutdownHook);
 
@@ -61,7 +59,7 @@ public class Main {
         try {
             Runtime.getRuntime().removeShutdownHook(shutdownHook);
         } catch (IllegalStateException ignored) {
-            // Shutdown already started; the shutdown hook halts with exitCodeHolder after finished releases.
+            // The shutdown hook owns the exit code once JVM shutdown starts.
             return;
         }
         System.exit(exitCode);
@@ -100,7 +98,7 @@ public class Main {
             System.err.println("Input error: " + e.getMessage());
             return ExitCode.PERMANENT_FAILURE.code();
         } catch (IOException e) {
-            if (isInterruptedIo(e) || shutdownSignal.isShutdownRequested()) {
+            if (shutdownSignal.isShutdownRequested(e)) {
                 System.err.println("Input interrupted during shutdown: " + e.getMessage());
                 return ExitCode.RETRYABLE_FAILURE.code();
             }
@@ -121,7 +119,7 @@ public class Main {
             AccountPaymentStore store,
             StepRetrier retrier) throws IOException, SQLException {
         // Open the input stream and check the header before connecting, so bad input never touches the database.
-        BufferedReader[] readerHolder = {openValidatedReader(config, inputOpener, retrier)};
+        BufferedReader[] readerHolder = {openValidatedReader(config, inputOpener, retrier, shutdownSignal)};
         CsvLoader loader = null;
         Connection initialConnection = null;
         try {
@@ -134,7 +132,7 @@ public class Main {
 
             LoadProgress progress = retrier.runStreamedLoad(WorkerStep.LOAD, () -> {
                 if (readerHolder[0] == null) {
-                    readerHolder[0] = openValidatedReaderOnce(config, inputOpener);
+                    readerHolder[0] = openValidatedReaderOnce(config, inputOpener, shutdownSignal);
                 }
                 try {
                     return activeLoader.load(readerHolder[0]);
@@ -158,16 +156,17 @@ public class Main {
     }
 
     private static BufferedReader openValidatedReader(
-            WorkerConfig config, InputOpener inputOpener, StepRetrier retrier) throws IOException {
+            WorkerConfig config, InputOpener inputOpener, StepRetrier retrier, ShutdownSignal shutdownSignal)
+            throws IOException {
         InputStream initialStream = retrier.runStorage(WorkerStep.FETCH, () -> inputOpener.open(config));
-        BufferedReader[] currentReader = {toUtf8Reader(initialStream)};
+        BufferedReader[] currentReader = {toUtf8Reader(initialStream, shutdownSignal)};
         try {
             retrier.runStorage(WorkerStep.VALIDATE, () -> {
                 if (currentReader[0] == null) {
-                    currentReader[0] = toUtf8Reader(inputOpener.open(config));
+                    currentReader[0] = toUtf8Reader(inputOpener.open(config), shutdownSignal);
                 }
                 try {
-                    CsvRowParser.requireValidHeader(currentReader[0].readLine());
+                    validateHeader(currentReader[0], shutdownSignal);
                     return null;
                 } catch (RetryableStorageException e) {
                     closeQuietly(currentReader[0]);
@@ -183,11 +182,11 @@ public class Main {
         }
     }
 
-    private static BufferedReader openValidatedReaderOnce(WorkerConfig config, InputOpener inputOpener)
-            throws IOException {
-        BufferedReader reader = toUtf8Reader(inputOpener.open(config));
+    private static BufferedReader openValidatedReaderOnce(
+            WorkerConfig config, InputOpener inputOpener, ShutdownSignal shutdownSignal) throws IOException {
+        BufferedReader reader = toUtf8Reader(inputOpener.open(config), shutdownSignal);
         try {
-            CsvRowParser.requireValidHeader(reader.readLine());
+            validateHeader(reader, shutdownSignal);
             return reader;
         } catch (RuntimeException | IOException e) {
             closeQuietly(reader);
@@ -219,8 +218,31 @@ public class Main {
         }
     }
 
-    private static BufferedReader toUtf8Reader(InputStream input) {
-        return new BufferedReader(new InputStreamReader(input, StandardCharsets.UTF_8));
+    private static void validateHeader(BufferedReader reader, ShutdownSignal shutdownSignal) throws IOException {
+        String header = reader.readLine();
+        if (shutdownSignal.isShutdownRequested()) {
+            throw new GracefulShutdownException(WorkerStep.VALIDATE, null);
+        }
+        CsvRowParser.requireValidHeader(header);
+    }
+
+    private static BufferedReader toUtf8Reader(InputStream input, ShutdownSignal shutdownSignal) {
+        // Cancel the underlying read without taking the BufferedReader's lock or interrupting JDBC work.
+        Runnable cancel = input instanceof S3Storage.ClosingS3Stream s3Input
+                ? s3Input::abort
+                : () -> closeQuietly(input);
+        BufferedReader reader = new BufferedReader(new InputStreamReader(input, StandardCharsets.UTF_8)) {
+            @Override
+            public void close() throws IOException {
+                try {
+                    super.close();
+                } finally {
+                    shutdownSignal.clearInputCancellation(cancel);
+                }
+            }
+        };
+        shutdownSignal.registerInputCancellation(cancel);
+        return reader;
     }
 
     private static InputStream openDefaultInput(WorkerConfig config) throws IOException {
@@ -231,10 +253,6 @@ public class Main {
 
     private static Connection openDefaultConnection(WorkerConfig config) throws SQLException {
         return DriverManager.getConnection(config.jdbcUrl(), config.dbUser(), config.dbPassword());
-    }
-
-    private static boolean isInterruptedIo(IOException e) {
-        return e instanceof InterruptedIOException || e instanceof ClosedByInterruptException;
     }
 
     private static void closeQuietly(Closeable closeable) {
