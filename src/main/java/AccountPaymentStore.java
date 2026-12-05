@@ -25,6 +25,9 @@ class AccountPaymentStore { // not final, so a test can watch each saveProgress 
                 (job_id, line_number, account_number, email, payment_due_date, payment_amount)
             VALUES (?, ?, ?, ?, ?, ?)""";
 
+    private static final String COUNT_INSERTED = """
+            SELECT COUNT(*) FROM account_payment WHERE job_id = ?""";
+
     private static final String UPDATE_PROGRESS = """
             UPDATE file_progress
             SET records_read = ?, records_inserted = ?, records_failed = ?,
@@ -91,6 +94,29 @@ class AccountPaymentStore { // not final, so a test can watch each saveProgress 
             statement.setString(5, jobId);
             statement.setString(6, STEP);
             return statement.executeUpdate();
+        }
+    }
+
+    /** Verifies persisted row and checkpoint totals before marking the run successful. */
+    void verifyProgress(Connection connection, String jobId, LoadProgress expected) throws SQLException {
+        long actualInserted;
+        try (PreparedStatement statement = connection.prepareStatement(COUNT_INSERTED)) {
+            statement.setString(1, jobId);
+            try (ResultSet result = statement.executeQuery()) {
+                result.next();
+                actualInserted = result.getLong(1);
+            }
+        }
+        if (actualInserted != expected.recordsInserted()) {
+            throw new SQLException("Row count verification mismatch for job " + jobId
+                    + ": expected " + expected.recordsInserted() + ", found " + actualInserted);
+        }
+        if (expected.recordsRead() > 0) {
+            LoadProgress persisted = readProgress(connection, jobId);
+            if (!persisted.equals(expected)) {
+                throw new SQLException("Checkpoint verification mismatch for job " + jobId
+                        + ": expected " + expected + ", found " + persisted);
+            }
         }
     }
 }

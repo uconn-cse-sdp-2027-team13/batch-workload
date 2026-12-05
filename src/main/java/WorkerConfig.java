@@ -15,14 +15,31 @@ record WorkerConfig(
         String dbUser,
         String dbPassword,
         int batchSize,
-        S3Config s3) {
+        S3Config s3,
+        int stepMaxRetries,
+        long stepRetryDelayMs) {
 
     static final int DEFAULT_BATCH_SIZE = 1000;
     static final int MIN_BATCH_SIZE = 1000;
     static final int MAX_BATCH_SIZE = 5000;
+    static final int DEFAULT_STEP_MAX_RETRIES = 3;
+    static final long DEFAULT_STEP_RETRY_DELAY_MS = 1000L;
 
     // Relative FILE_PATH values resolve under the mounted input directory; absolute ones are used as given.
     private static final Path DATA_DIR = Path.of("/data");
+
+    WorkerConfig(
+            String jobId,
+            Path file,
+            String objectKey,
+            String jdbcUrl,
+            String dbUser,
+            String dbPassword,
+            int batchSize,
+            S3Config s3) {
+        this(jobId, file, objectKey, jdbcUrl, dbUser, dbPassword, batchSize, s3,
+                DEFAULT_STEP_MAX_RETRIES, DEFAULT_STEP_RETRY_DELAY_MS);
+    }
 
     static WorkerConfig fromEnv(Map<String, String> env) {
         String objectKey = required(env, "FILE_PATH");
@@ -34,8 +51,12 @@ record WorkerConfig(
                 required(env, "JDBC_URL"),
                 required(env, "DB_USER"),
                 required(env, "DB_PASSWORD"),
-                batchSize(env.get("BATCH_SIZE")),
-                s3);
+                (int) wholeNumber(env.get("BATCH_SIZE"), "BATCH_SIZE", DEFAULT_BATCH_SIZE, MIN_BATCH_SIZE, MAX_BATCH_SIZE),
+                s3,
+                (int) wholeNumber(env.get("STEP_MAX_RETRIES"), "STEP_MAX_RETRIES",
+                        DEFAULT_STEP_MAX_RETRIES, 0, Integer.MAX_VALUE),
+                wholeNumber(env.get("STEP_RETRY_DELAY_MS"), "STEP_RETRY_DELAY_MS",
+                        DEFAULT_STEP_RETRY_DELAY_MS, 0, Long.MAX_VALUE));
     }
 
     boolean usesS3() {
@@ -59,21 +80,23 @@ record WorkerConfig(
         }
     }
 
-    private static int batchSize(String value) {
+    private static long wholeNumber(String value, String name, long defaultValue, long min, long max) {
         if (value == null || value.isBlank()) {
-            return DEFAULT_BATCH_SIZE;
+            return defaultValue;
         }
-        int size;
+        long parsed;
         try {
-            size = Integer.parseInt(value.strip());
+            parsed = Long.parseLong(value.strip());
         } catch (NumberFormatException e) {
-            throw new WorkerInputException("BATCH_SIZE must be a whole number, got: " + value);
+            throw new WorkerInputException(name + " must be a whole number, got: " + value);
         }
-        if (size < MIN_BATCH_SIZE || size > MAX_BATCH_SIZE) {
-            throw new WorkerInputException(
-                    "BATCH_SIZE must be between " + MIN_BATCH_SIZE + " and " + MAX_BATCH_SIZE + ", got: " + size);
+        if (parsed < min || parsed > max) {
+            String range = max == Long.MAX_VALUE || max == Integer.MAX_VALUE
+                    ? "at least " + min
+                    : "between " + min + " and " + max;
+            throw new WorkerInputException(name + " must be " + range + ", got: " + parsed);
         }
-        return size;
+        return parsed;
     }
 }
 

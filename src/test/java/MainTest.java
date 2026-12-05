@@ -1,13 +1,21 @@
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 
+import java.io.ByteArrayInputStream;
+import java.io.FilterInputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -127,6 +135,274 @@ class MainTest {
         String unreachable = "jdbc:h2:tcp://localhost:1/nothing-here";
 
         assertEquals(ExitCode.RETRYABLE_FAILURE.code(), Main.run(env(csv, unreachable)));
+    }
+
+    @Test
+    void transientStorageFetchAndStreamErrorsRecoverAndFinishJob() throws Exception {
+        Path csv = writeCsv(CsvRowParser.EXPECTED_HEADER, validRows(1, 2500));
+        Map<String, String> env = env(csv, db.url);
+        env.put("STEP_MAX_RETRIES", "3");
+        env.put("STEP_RETRY_DELAY_MS", "0");
+
+        AtomicInteger openAttempts = new AtomicInteger();
+        Main.InputOpener flakyOpener = cfg -> {
+            int call = openAttempts.incrementAndGet();
+            if (call <= 2) {
+                throw new RetryableStorageException("transient S3 503 on open #" + call, null);
+            }
+            InputStream fileStream = Files.newInputStream(csv);
+            if (call == 3) {
+                // Fail after yielding enough bytes for header + batch 1, simulating mid-stream drop during LOAD.
+                return new FailingAfterBytesStream(fileStream, 90_000);
+            }
+            return fileStream;
+        };
+
+        int exitCode = Main.run(
+                env,
+                new ShutdownSignal(),
+                flakyOpener,
+                cfg -> DriverManager.getConnection(cfg.jdbcUrl(), cfg.dbUser(), cfg.dbPassword()),
+                new AccountPaymentStore());
+
+        assertEquals(ExitCode.SUCCESS.code(), exitCode);
+        assertEquals(4, openAttempts.get());
+        assertEquals(2500, db.count("SELECT COUNT(*) FROM account_payment"));
+        assertEquals(new LoadProgress(2500, 2500, 0, 2500), db.progress(JOB_ID));
+    }
+
+    @Test
+    void storageFailureExhaustingMaxRetriesExits10() throws Exception {
+        Path csv = writeCsv(CsvRowParser.EXPECTED_HEADER, validRows(1, 10));
+        Map<String, String> env = env(csv, db.url);
+        env.put("STEP_MAX_RETRIES", "2");
+        env.put("STEP_RETRY_DELAY_MS", "0");
+
+        AtomicInteger openAttempts = new AtomicInteger();
+        Main.InputOpener failingOpener = cfg -> {
+            openAttempts.incrementAndGet();
+            throw new RetryableStorageException("persistent S3 outage", null);
+        };
+
+        int exitCode = Main.run(
+                env,
+                new ShutdownSignal(),
+                failingOpener,
+                cfg -> DriverManager.getConnection(cfg.jdbcUrl(), cfg.dbUser(), cfg.dbPassword()),
+                new AccountPaymentStore());
+
+        assertEquals(ExitCode.RETRYABLE_FAILURE.code(), exitCode);
+        assertEquals(3, openAttempts.get());
+        assertEquals(0, db.count("SELECT COUNT(*) FROM account_payment"));
+    }
+
+    @Test
+    void badHeaderExits20ImmediatelyWithoutRetrying() throws Exception {
+        Path csv = writeCsv("wrong,header", validRows(1, 5));
+        Map<String, String> env = env(csv, db.url);
+        env.put("STEP_MAX_RETRIES", "3");
+        env.put("STEP_RETRY_DELAY_MS", "0");
+
+        AtomicInteger openAttempts = new AtomicInteger();
+        int exitCode = Main.run(
+                env,
+                new ShutdownSignal(),
+                cfg -> {
+                    openAttempts.incrementAndGet();
+                    return Files.newInputStream(csv);
+                },
+                cfg -> DriverManager.getConnection(cfg.jdbcUrl(), cfg.dbUser(), cfg.dbPassword()),
+                new AccountPaymentStore());
+
+        assertEquals(ExitCode.PERMANENT_FAILURE.code(), exitCode);
+        assertEquals(1, openAttempts.get());
+    }
+
+    @Test
+    void transientValidateHeaderReadErrorRecoversOnRetry() throws Exception {
+        Path csv = writeCsv(CsvRowParser.EXPECTED_HEADER, validRows(1, 5));
+        Map<String, String> env = env(csv, db.url);
+        env.put("STEP_MAX_RETRIES", "2");
+        env.put("STEP_RETRY_DELAY_MS", "0");
+
+        AtomicInteger openAttempts = new AtomicInteger();
+        Main.InputOpener flakyHeaderOpener = cfg -> {
+            if (openAttempts.incrementAndGet() == 1) {
+                return new FailingAfterBytesStream(Files.newInputStream(csv), 10);
+            }
+            return Files.newInputStream(csv);
+        };
+
+        int exitCode = Main.run(
+                env,
+                new ShutdownSignal(),
+                flakyHeaderOpener,
+                cfg -> DriverManager.getConnection(cfg.jdbcUrl(), cfg.dbUser(), cfg.dbPassword()),
+                new AccountPaymentStore());
+
+        assertEquals(ExitCode.SUCCESS.code(), exitCode);
+        assertEquals(2, openAttempts.get());
+        assertEquals(5, db.count("SELECT COUNT(*) FROM account_payment"));
+    }
+
+    @Test
+    void transientDatabaseConnectionAndVerifyErrorsRecover() throws Exception {
+        Path csv = writeCsv(CsvRowParser.EXPECTED_HEADER, validRows(1, 1500));
+        Map<String, String> env = env(csv, db.url);
+        env.put("STEP_MAX_RETRIES", "3");
+        env.put("STEP_RETRY_DELAY_MS", "0");
+
+        AtomicInteger connectAttempts = new AtomicInteger();
+        AtomicInteger verifyAttempts = new AtomicInteger();
+        AccountPaymentStore flakyVerifyStore = new AccountPaymentStore() {
+            @Override
+            void verifyProgress(Connection connection, String jobId, LoadProgress expected) throws SQLException {
+                if (verifyAttempts.incrementAndGet() == 1) {
+                    throw new SQLException("transient verify blip");
+                }
+                super.verifyProgress(connection, jobId, expected);
+            }
+        };
+
+        int exitCode = Main.run(
+                env,
+                new ShutdownSignal(),
+                cfg -> Files.newInputStream(csv),
+                cfg -> {
+                    if (connectAttempts.incrementAndGet() <= 2) {
+                        throw new SQLException("transient connect failure");
+                    }
+                    return DriverManager.getConnection(cfg.jdbcUrl(), cfg.dbUser(), cfg.dbPassword());
+                },
+                flakyVerifyStore);
+
+        assertEquals(ExitCode.SUCCESS.code(), exitCode);
+        assertEquals(3, connectAttempts.get());
+        assertEquals(2, verifyAttempts.get());
+        assertEquals(1500, db.count("SELECT COUNT(*) FROM account_payment"));
+        assertEquals(new LoadProgress(1500, 1500, 0, 1500), db.progress(JOB_ID));
+    }
+
+    @Test
+    void shutdownMidLoadCommitsCheckpointAndResumesToCompletion() throws Exception {
+        Path csv = writeCsv(CsvRowParser.EXPECTED_HEADER, validRows(1, 2500));
+        Map<String, String> env = env(csv, db.url);
+        env.put("STEP_RETRY_DELAY_MS", "0");
+
+        ShutdownSignal shutdown = new ShutdownSignal();
+        AccountPaymentStore stopAfterFirstBatch = new AccountPaymentStore() {
+            @Override
+            void saveProgress(Connection connection, String jobId, LoadProgress progress) throws SQLException {
+                if (progress.checkpointOffset() == 1000L) {
+                    shutdown.requestShutdown();
+                }
+                super.saveProgress(connection, jobId, progress);
+            }
+        };
+
+        int firstExit = Main.run(
+                env,
+                shutdown,
+                cfg -> Files.newInputStream(csv),
+                cfg -> DriverManager.getConnection(cfg.jdbcUrl(), cfg.dbUser(), cfg.dbPassword()),
+                stopAfterFirstBatch);
+
+        assertEquals(ExitCode.RETRYABLE_FAILURE.code(), firstExit);
+        assertEquals(1000, db.count("SELECT COUNT(*) FROM account_payment"));
+        assertEquals(new LoadProgress(1000, 1000, 0, 1000), db.progress(JOB_ID));
+
+        int resumedExit = Main.run(env);
+
+        assertEquals(ExitCode.SUCCESS.code(), resumedExit);
+        assertEquals(2500, db.count("SELECT COUNT(*) FROM account_payment"));
+        assertEquals(new LoadProgress(2500, 2500, 0, 2500), db.progress(JOB_ID));
+    }
+
+    @Test
+    void threadInterruptMidBatchFlushesPendingBatchAndExits10() throws Exception {
+        List<String> rows = validRows(1, 2500);
+        StringBuilder content = new StringBuilder(CsvRowParser.EXPECTED_HEADER).append('\n');
+        rows.forEach(r -> content.append(r).append('\n'));
+        byte[] bytes = content.toString().getBytes(StandardCharsets.UTF_8);
+
+        Map<String, String> env = env(tempDir.resolve("unused.csv"), db.url);
+        env.put("STEP_RETRY_DELAY_MS", "0");
+
+        // Interrupt the current worker thread mid-batch (after 400 lines) while streaming.
+        InputStream interruptingStream = new FilterInputStream(new ByteArrayInputStream(bytes)) {
+            private int newlines;
+            private boolean interrupted;
+
+            @Override
+            public int read(byte[] b, int off, int len) throws IOException {
+                int n = super.read(b, off, len);
+                if (n > 0 && !interrupted) {
+                    for (int i = 0; i < n; i++) {
+                        if (b[off + i] == '\n') {
+                            newlines++;
+                        }
+                    }
+                    if (newlines >= 400) {
+                        interrupted = true;
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                return n;
+            }
+        };
+
+        try {
+            int exitCode = Main.run(
+                    env,
+                    new ShutdownSignal(),
+                    cfg -> interruptingStream,
+                    cfg -> DriverManager.getConnection(cfg.jdbcUrl(), cfg.dbUser(), cfg.dbPassword()),
+                    new AccountPaymentStore());
+
+            assertEquals(ExitCode.RETRYABLE_FAILURE.code(), exitCode);
+            LoadProgress saved = db.progress(JOB_ID);
+            long count = db.count("SELECT COUNT(*) FROM account_payment");
+            assertEquals(saved.recordsInserted(), count);
+            assertEquals(saved.checkpointOffset(), count);
+            assertEquals(true, count > 0 && count < 2500);
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    private static final class FailingAfterBytesStream extends FilterInputStream {
+        private final long maxBytes;
+        private long readBytes;
+
+        FailingAfterBytesStream(InputStream in, long maxBytes) {
+            super(in);
+            this.maxBytes = maxBytes;
+        }
+
+        @Override
+        public int read() throws IOException {
+            if (readBytes >= maxBytes) {
+                throw new RetryableStorageException("simulated S3 stream reset", null);
+            }
+            int value = super.read();
+            if (value >= 0) {
+                readBytes++;
+            }
+            return value;
+        }
+
+        @Override
+        public int read(byte[] b, int off, int len) throws IOException {
+            if (readBytes >= maxBytes) {
+                throw new RetryableStorageException("simulated S3 stream reset", null);
+            }
+            int allowed = (int) Math.min(len, maxBytes - readBytes);
+            int n = super.read(b, off, allowed);
+            if (n > 0) {
+                readBytes += n;
+            }
+            return n;
+        }
     }
 
     private Map<String, String> env(Path csv, String jdbcUrl) {

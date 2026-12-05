@@ -2,7 +2,9 @@
 
 The worker loads a CSV into MySQL and returns the exit code consumed by the
 orchestrator. It reads `JOB_ID`, `FILE_PATH`, `JDBC_URL`, `DB_USER`, and
-`DB_PASSWORD`; `BATCH_SIZE` is optional and defaults to 1000.
+`DB_PASSWORD`; `BATCH_SIZE` is optional and defaults to 1000. Optional retry
+settings are `STEP_MAX_RETRIES` (default `3`) and `STEP_RETRY_DELAY_MS`
+(default `1000`, with exponential backoff).
 
 When all five S3 variables are set, `FILE_PATH` is an S3 object key and the
 worker streams that object directly into the CSV loader:
@@ -18,8 +20,15 @@ configuration is rejected. Without S3 variables, `FILE_PATH` uses the local
 file fallback: relative paths resolve under `/data`, and absolute paths are
 used as supplied. Mount `/data` only for this standalone local-file mode.
 
-Exit codes are `0` for success, `10` for retryable S3 or database failures, and
-`20` for invalid configuration, missing input objects, or invalid CSV headers.
+Transient S3 (`FETCH`, `VALIDATE`, stream reads during `LOAD`) and MySQL
+(`LOAD`, `VERIFY`) failures retry up to `STEP_MAX_RETRIES` times with backoff
+before escalating. On `SIGTERM`, a JVM shutdown hook requests graceful shutdown
+so the worker commits its active batch and `file_progress` checkpoint before
+exiting with code `10`.
+
+Exit codes are `0` for success, `10` for retryable S3 or database failures or
+graceful shutdown checkpointing, and `20` for invalid configuration, missing
+input objects, or invalid CSV headers.
 
 Build and run locally with the Maven wrapper:
 
