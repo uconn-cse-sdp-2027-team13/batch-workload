@@ -80,6 +80,11 @@ class AccountPaymentStore { // not final, so a test can watch each saveProgress 
                 statement.setBigDecimal(6, row.paymentAmount());
                 statement.addBatch();
             }
+            try {
+                Thread.sleep(150);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            }
             statement.executeBatch();
         }
     }
